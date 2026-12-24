@@ -10,7 +10,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const VENDOR: u16 = 0x264a;
 /// PIDs of the TT LCD Screen device table. 0x2348 = water-cooling-single-panel (720x720), verified.
-pub const KNOWN_PIDS: [u16; 6] = [0x2348, 0x2347, 0x234c, 0x234d, 0x2350, 0x2351];
+/// 0x22c5 = MineCube 360 Ultra face (720x720), one HID device per face, verified.
+pub const KNOWN_PIDS: [u16; 7] = [0x2348, 0x2347, 0x234c, 0x234d, 0x2350, 0x2351, 0x22c5];
+pub const MINECUBE_PID: u16 = 0x22c5;
+
+/// Face labels ("USB1".."USB4") of every MineCube face present, sorted. Each face is its own
+/// HID device and its product string ("ThermalTake USB1 Device") names the face.
+pub fn face_labels() -> Vec<String> {
+    let mut v: Vec<String> = hid::enumerate(VENDOR)
+        .into_iter()
+        .filter(|d| d.product_id == MINECUBE_PID && (d.usage_page == 0 || d.usage_page >= 0xff00))
+        .filter_map(|d| d.product.split_whitespace().find(|w| w.starts_with("USB")).map(str::to_string))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -57,6 +72,11 @@ pub enum Cmd {
     Shutdown,
     /// stop the thread but leave the panel in real-time mode (hand-over to another process)
     Release,
+    /// close the connection and stay idle until `Unhold`, so another session can use the panel;
+    /// the sender is signalled once the connection is closed
+    Hold(Sender<()>),
+    /// reconnect after `Hold`
+    Unhold,
 }
 
 #[derive(Default)]
@@ -77,14 +97,17 @@ pub struct DeviceHandle {
 pub struct DeviceConfig {
     pub pid: Option<u16>,
     pub serial: Option<String>,
+    /// Word the product string must contain, e.g. "USB2" for one MineCube face.
+    pub product: Option<String>,
     pub brightness: u8,
-    pub rotation: u16,
+    /// None keeps the rotation the panel reports; Some(d) is applied on connect.
+    pub rotation: Option<u16>,
     pub debug: bool,
 }
 
 impl Default for DeviceConfig {
     fn default() -> Self {
-        Self { pid: None, serial: None, brightness: 100, rotation: 0, debug: false }
+        Self { pid: None, serial: None, product: None, brightness: 100, rotation: None, debug: false }
     }
 }
 
@@ -164,6 +187,7 @@ struct Worker {
     status: Arc<Mutex<Status>>,
     conn: Option<Conn>,
     suspended: bool,
+    held: bool,
     sent_seq: u64,
     last_sent: Instant,
     last_frame: Option<Arc<Vec<u8>>>,
@@ -178,13 +202,17 @@ fn now_ms() -> u64 {
 
 impl Worker {
     fn new(cfg: DeviceConfig, rx: Receiver<Cmd>, slot: Arc<(Mutex<Slot>, Condvar)>, status: Arc<Mutex<Status>>) -> Self {
-        Self { cfg, rx, slot, status, conn: None, suspended: false, sent_seq: 0, last_sent: Instant::now(), last_frame: None, stat_t: Instant::now(), stat_n: 0, stat_ms: 0.0 }
+        Self { cfg, rx, slot, status, conn: None, suspended: false, held: false, sent_seq: 0, last_sent: Instant::now(), last_frame: None, stat_t: Instant::now(), stat_n: 0, stat_ms: 0.0 }
     }
 
     fn log(&self, m: &str) {
         if self.cfg.debug {
-            say_err!("[device] {m}");
+            say_err!("[device{}] {m}", self.tag());
         }
+    }
+
+    fn tag(&self) -> String {
+        self.cfg.product.as_ref().map(|p| format!(" {p}")).unwrap_or_default()
     }
 
     fn set_state(&self, s: State, msg: &str) {
@@ -198,6 +226,7 @@ impl Worker {
 
     fn request(&mut self, cmd: &str, body: Option<&str>, timeout: Duration) -> Result<p::Response, String> {
         let debug = self.cfg.debug;
+        let tag = self.tag();
         let c = self.conn.as_mut().ok_or("not connected")?;
         // drop stale input
         let mut buf = [0u8; 2048];
@@ -209,7 +238,7 @@ impl Worker {
         let seq = c.seq;
         c.seq += 1;
         if debug {
-            say_err!("[device] -> {cmd} {} seq {seq}", body.unwrap_or(""));
+            say_err!("[device{tag}] -> {cmd} {} seq {seq}", body.unwrap_or(""));
         }
         for r in p::to_reports(&p::pack_control(&p::build_request(cmd, seq, body, now_ms()))) {
             c.dev.write(&r).map_err(|e| e.to_string())?;
@@ -220,7 +249,7 @@ impl Worker {
             let n = c.dev.read_timeout(&mut buf, left.max(1)).map_err(|e| e.to_string())?;
             for r in c.reader.push(&buf[..n]) {
                 if debug {
-                    say_err!("[device] <- {} ack {:?} {}", r.code, r.ack, &r.body.chars().take(160).collect::<String>());
+                    say_err!("[device{tag}] <- {} ack {:?} {}", r.code, r.ack, &r.body.chars().take(160).collect::<String>());
                 }
                 if r.ack == Some(seq + 1) {
                     return Ok(r);
@@ -265,6 +294,7 @@ impl Worker {
                 None => KNOWN_PIDS.contains(&d.product_id),
             })
             .filter(|d| self.cfg.serial.as_ref().map_or(true, |s| &d.serial == s))
+            .filter(|d| self.cfg.product.as_ref().map_or(true, |w| d.product.split_whitespace().any(|x| x == w)))
             .filter(|d| d.usage_page == 0 || d.usage_page >= 0xff00)
             .collect();
         let d = list.first().ok_or("Thermaltake LCD not found")?;
@@ -301,9 +331,11 @@ impl Worker {
         self.command("realtimeDisplay", Some(r#"{"enable":true}"#), 15, Duration::from_secs(1))?;
         let b = format!(r#"{{"value":{}}}"#, self.cfg.brightness.min(100));
         let _ = self.command("brightness", Some(&b), 2, Duration::from_millis(300));
-        if props["degree"].as_u64() != Some(self.cfg.rotation as u64) {
-            let r = format!(r#"{{"degree":{}}}"#, self.cfg.rotation);
-            let _ = self.command("rotate", Some(&r), 2, Duration::from_millis(300));
+        if let Some(rot) = self.cfg.rotation {
+            if props["degree"].as_u64() != Some(rot as u64) {
+                let r = format!(r#"{{"degree":{rot}}}"#);
+                let _ = self.command("rotate", Some(&r), 2, Duration::from_millis(300));
+            }
         }
         self.set_state(State::Ready, "streaming");
         self.last_sent = Instant::now() - Duration::from_secs(10);
@@ -361,7 +393,7 @@ impl Worker {
                 }
             }
             Cmd::Rotate(d) => {
-                self.cfg.rotation = d;
+                self.cfg.rotation = Some(d);
                 if self.conn.is_some() && !self.suspended {
                     let r = format!(r#"{{"degree":{d}}}"#);
                     if let Err(e) = self.command("rotate", Some(&r), 1, Duration::from_millis(200)) {
@@ -382,6 +414,18 @@ impl Worker {
                     if let Err(e) = self.bring_up() {
                         self.disconnect(&e);
                     }
+                }
+            }
+            Cmd::Hold(done) => {
+                self.held = true;
+                self.conn = None;
+                self.set_state(State::Suspended, "paused for a file upload");
+                let _ = done.send(());
+            }
+            Cmd::Unhold => {
+                self.held = false;
+                if !self.suspended {
+                    self.set_state(State::Searching, "reconnecting");
                 }
             }
             Cmd::Raw(cmd, body) => {
@@ -405,7 +449,7 @@ impl Worker {
                     return;
                 }
             }
-            if self.suspended {
+            if self.suspended || self.held {
                 if let Ok(c) = self.rx.recv_timeout(Duration::from_millis(200)) {
                     if !self.handle_cmd(c) {
                         return;

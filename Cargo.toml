@@ -10,6 +10,11 @@ repository = "https://github.com/b1itt3ss-creator/ttlcd"
 name = "ttlcd"
 path = "src/main.rs"
 
+# same program with the console subsystem on Windows, for command-line use
+[[bin]]
+name = "ttlcd-cli"
+path = "src/main.rs"
+
 [dependencies]
 # GUI (immediate mode, OpenGL via glow: small and fast)
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
@@ -50,6 +55,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_System_Registry",
   "Win32_System_Console",
+  "Win32_Globalization",
+  "Win32_Security_Cryptography",
   "Win32_System_Memory",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

@@ -1,11 +1,14 @@
 //! Editor GUI (egui/eframe, OpenGL).
 
+mod cube;
+mod facevideo;
 mod canvas;
 mod props;
 mod ui_util;
 
 use crate::device::{Cmd, DeviceHandle, State};
 use crate::engine::Engine;
+use crate::faces::{self, Face};
 use crate::sensors::SensorHub;
 use crate::store::{self, Settings, ThemeEntry};
 use crate::theme::*;
@@ -35,10 +38,16 @@ pub fn run(settings: Settings, debug: bool) {
     let rx = ipc::listen(gui_flag.clone());
     let hub = SensorHub::start(crate::sensor_config(&settings));
     crate::ensure_cpu_sensor(hub.clone());
-    let dev = DeviceHandle::spawn(crate::device_config(&settings, debug));
-    let (theme, dir, id) = load_active(&settings);
-    let engine = Engine::start(theme.clone(), dir.clone(), hub.clone(), Some(dev.clone()), settings.jpeg_quality, crate::ffmpeg_of(&settings));
-    engine.output_enabled.store(settings.output_enabled, Ordering::Relaxed);
+    let labels = crate::device::face_labels();
+    if !labels.is_empty() {
+        let used: Vec<String> = labels.iter().map(|l| settings.theme_for(l)).collect();
+        faces::drop_identical_copies(&used);
+    }
+    let faces = Arc::new(faces::start(&settings, &hub, debug, None, labels));
+    for f in faces.iter() {
+        f.engine.output_enabled.store(settings.output_enabled, Ordering::Relaxed);
+    }
+    let (theme, dir, id) = faces::load_or_default(&settings.theme_for(&faces[0].label));
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_app_id("ttlcd").with_title("TT LCD — ttlcd").with_inner_size([1360.0, 860.0]).with_min_inner_size([980.0, 640.0]).with_icon(Arc::new(icon())),
@@ -46,7 +55,7 @@ pub fn run(settings: Settings, debug: bool) {
     };
     let keep = Arc::new(std::sync::atomic::AtomicBool::new(settings.keep_running_on_close));
     let keep2 = keep.clone();
-    let (e2, d2) = (engine.clone(), dev.clone());
+    let f2 = faces.clone();
     let rx = Arc::new(Mutex::new(rx));
     let rx2 = rx.clone();
     // tray icon: events are queued and the UI is woken up to handle them
@@ -65,7 +74,7 @@ pub fn run(settings: Settings, debug: bool) {
         Box::new(move |cc| {
             let _ = UI_CTX.set(cc.egui_ctx.clone());
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            let mut app = App::new(settings, hub, d2, e2, theme, dir, id, rx2, keep2);
+            let mut app = App::new(settings, hub, f2, theme, dir, id, rx2, keep2);
             app.tray_ok = tray_ok;
             Ok(Box::new(app))
         }),
@@ -80,9 +89,8 @@ pub fn run(settings: Settings, debug: bool) {
     // The native window is only destroyed when this process ends (eframe keeps it alive after
     // run_native returns), so never keep working here: an un-pumped window is reported by
     // Windows as "not responding". Hand the panel over to a lightweight headless process instead.
-    engine.stop();
     if keep.load(Ordering::Relaxed) {
-        dev.release(Duration::from_millis(300));
+        faces::release_all(&faces, Duration::from_millis(300));
         crate::no_fd_leaks();
         let spawned = crate::self_exe().and_then(|exe| {
             let mut c = std::process::Command::new(exe);
@@ -96,36 +104,61 @@ pub fn run(settings: Settings, debug: bool) {
         });
         if let Err(e) = spawned {
             say_err!("could not continue in the background: {e}");
-            dev.shutdown_timeout(Duration::from_millis(1500));
+            faces::shutdown_all(&faces, Duration::from_millis(1500));
         }
     } else {
-        dev.shutdown_timeout(Duration::from_millis(1500));
+        faces::shutdown_all(&faces, Duration::from_millis(1500));
     }
     // exit right away (also tears down the window)
     std::process::exit(0);
 }
 
-fn load_active(s: &Settings) -> (Theme, PathBuf, String) {
-    if let Some((t, d)) = store::load_theme(&s.active_theme) {
-        return (t, d, s.active_theme.clone());
-    }
-    let list = store::list_themes();
-    if let Some(e) = list.first() {
-        if let Some((t, d)) = store::load_theme(&e.id) {
-            return (t, d, e.id.clone());
-        }
-    }
-    let t = crate::presets::dashboard(crate::i18n::is_pt());
-    let id = store::create_theme(&t).unwrap_or_default();
-    (t, store::themes_dir().join(&id), id)
+pub fn icon() -> egui::IconData {
+    icon_sized(64)
 }
 
-pub fn icon() -> egui::IconData {
-    let n = 64;
+/// Gives this thread's visible top-level windows the icon built into the exe, large (taskbar,
+/// Alt+Tab) and small (title bar). The window toolkit only sets the small one. True once a
+/// window got it.
+#[cfg(windows)]
+fn set_window_icons() -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 || !GetWindow(hwnd, GW_OWNER).is_null() {
+            return 1;
+        }
+        let module = GetModuleHandleW(std::ptr::null());
+        let id = 1usize as *const u16;
+        for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            let size = GetSystemMetrics(metric);
+            let icon = LoadImageW(module, id, IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
+            if !icon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+                *(found as *mut bool) = true;
+            }
+        }
+        1
+    }
+    let mut found = false;
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut found as *mut bool as LPARAM) };
+    found
+}
+
+#[cfg(not(windows))]
+fn set_window_icons() -> bool {
+    true
+}
+
+/// The app icon drawn at `n` x `n` pixels (the design is laid out on a 64-pixel grid).
+pub fn icon_sized(n: usize) -> egui::IconData {
+    let k = n as f32 / 64.0;
     let mut rgba = vec![0u8; n * n * 4];
     for y in 0..n {
         for x in 0..n {
-            let (dx, dy) = (x as f32 - 31.5, y as f32 - 31.5);
+            let (dx, dy) = ((x as f32 + 0.5) / k - 32.0, (y as f32 + 0.5) / k - 32.0);
             let d = (dx * dx + dy * dy).sqrt();
             let i = (y * n + x) * 4;
             let ang = dy.atan2(dx).to_degrees();
@@ -153,6 +186,10 @@ struct App {
     s: Settings,
     saved_settings: Settings,
     hub: Arc<SensorHub>,
+    faces: Arc<Vec<Face>>,
+    /// index of the face being edited (`faces.len()` = the "All" tab); `dev` and `engine`
+    /// belong to it, or to the first face on the "All" tab
+    cur: usize,
     dev: DeviceHandle,
     engine: Arc<Engine>,
     themes: Vec<ThemeEntry>,
@@ -185,6 +222,10 @@ struct App {
     autostart: bool,
     suspended: bool,
     tray_ok: bool,
+    /// Frames left in which to hand the window its large (taskbar) icon.
+    icon_tries: u32,
+    /// When a MineCube face was last seen connected.
+    cube_seen: Option<Instant>,
     hidden: bool,
     usb: crate::usb_access::Access,
     usb_checked: Instant,
@@ -192,17 +233,22 @@ struct App {
     show_usb: bool,
     usb_result: Arc<Mutex<Option<Result<(), String>>>>,
     usb_busy: bool,
+    face_videos: facevideo::FaceVideos,
+    cube: cube::CubeView,
 }
 
 impl App {
     #[allow(clippy::too_many_arguments)]
-    fn new(s: Settings, hub: Arc<SensorHub>, dev: DeviceHandle, engine: Arc<Engine>, theme: Theme, dir: PathBuf, id: String, ipc: Arc<Mutex<Option<IpcRx>>>, keep: Arc<std::sync::atomic::AtomicBool>) -> Self {
+    fn new(s: Settings, hub: Arc<SensorHub>, faces: Arc<Vec<Face>>, theme: Theme, dir: PathBuf, id: String, ipc: Arc<Mutex<Option<IpcRx>>>, keep: Arc<std::sync::atomic::AtomicBool>) -> Self {
         let mut canvas = canvas::Canvas::default();
         canvas.grid = false;
+        let (dev, engine) = (faces[0].dev.clone(), faces[0].engine.clone());
         Self {
             saved_settings: s.clone(),
             s,
             hub,
+            faces,
+            cur: 0,
             dev,
             engine,
             themes: store::list_themes(),
@@ -235,6 +281,8 @@ impl App {
             autostart: autostart::enabled(),
             suspended: false,
             tray_ok: false,
+            icon_tries: 30,
+            cube_seen: None,
             hidden: false,
             usb: crate::usb_access::Access::Ok,
             usb_checked: Instant::now() - Duration::from_secs(10),
@@ -242,13 +290,109 @@ impl App {
             show_usb: false,
             usb_result: Arc::new(Mutex::new(None)),
             usb_busy: false,
+            face_videos: facevideo::FaceVideos::default(),
+            cube: cube::CubeView::default(),
         }
     }
 
     fn set_suspended(&mut self, off: bool) {
         self.suspended = off;
         crate::tray::SCREEN_OFF.store(off, Ordering::Relaxed);
-        self.dev.send(if off { Cmd::Suspend } else { Cmd::Resume });
+        for f in self.faces.iter() {
+            f.dev.send(if off { Cmd::Suspend } else { Cmd::Resume });
+        }
+    }
+
+    fn multi(&self) -> bool {
+        self.faces.len() > 1
+    }
+
+    /// True while a MineCube is attached: more than one face, and one of them connected within
+    /// the last few seconds (faces briefly reconnect after a pause or restart). The cube pane,
+    /// the face tabs and the Face videos window show only then.
+    fn cube_present(&self) -> bool {
+        self.faces.iter().filter(|f| !f.label.is_empty()).count() > 1 && self.cube_seen.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    }
+
+    fn all_tab(&self) -> bool {
+        self.cur >= self.faces.len()
+    }
+
+    /// Label of the tab being edited: a face label, `faces::ALL`, or "" on single panels.
+    fn cur_label(&self) -> String {
+        if self.all_tab() { faces::ALL.to_string() } else { self.faces[self.cur].label.clone() }
+    }
+
+    /// Theme ids shown on the faces other than the one being edited (none on the "All" tab).
+    fn other_theme_ids(&self) -> Vec<String> {
+        if self.all_tab() {
+            return vec![];
+        }
+        let me = &self.faces[self.cur].label;
+        self.faces.iter().filter(|f| &f.label != me).map(|f| self.s.theme_for(&f.label)).collect()
+    }
+
+    /// Makes face `i` (or the "All" tab when `i == faces.len()`) the one being edited.
+    fn select_face(&mut self, i: usize) {
+        if i == self.cur || i > self.faces.len() || (i == self.faces.len() && !self.multi()) {
+            return;
+        }
+        self.save_now();
+        self.cur = i;
+        if i < self.faces.len() {
+            self.cube.show(&self.faces[i].label);
+        } else {
+            self.cube.show_all();
+        }
+        let f = &self.faces[i.min(self.faces.len() - 1)];
+        self.dev = f.dev.clone();
+        self.engine = f.engine.clone();
+        self.tex_seq = u64::MAX;
+        let ids: Vec<String> = self.faces.iter().map(|f| self.s.theme_for(&f.label)).collect();
+        if self.all_tab() && ids.windows(2).any(|w| w[0] != w[1]) {
+            self.toast(t("The faces show different themes: pick a theme to put it on all four"));
+        }
+        let id = faces::load_or_default(&ids[i.min(ids.len() - 1)]).2;
+        self.refresh_themes();
+        self.theme_id.clear();
+        self.switch_theme(&id);
+    }
+
+    /// First edit on a MineCube of a plain theme (no face suffix), or of a theme that faces
+    /// outside the tab also show: the tab moves to its own copy ("<theme> (Front)", or
+    /// "<theme> (All)" on every face), so plain themes and the other faces stay unchanged.
+    fn copy_on_write(&mut self) {
+        if !self.multi() {
+            return;
+        }
+        let plain = faces::base_name(&self.saved.name) == self.saved.name;
+        let shared = !self.all_tab() && self.other_theme_ids().contains(&self.theme_id);
+        if !plain && !shared {
+            return;
+        }
+        let label = self.cur_label();
+        let want = faces::unique_name(faces::base_name(&self.saved.name), &label);
+        match store::duplicate_theme(&self.theme_id, &want) {
+            Ok(nid) => {
+                let Some((saved, dir)) = store::load_theme(&nid) else { return };
+                let old = self.saved.name.clone();
+                for t in self.undo.iter_mut().chain(self.redo.iter_mut()).chain([&mut self.theme, &mut self.committed]) {
+                    if t.name == old {
+                        t.name = want.clone();
+                    }
+                }
+                self.saved = saved;
+                self.dir = dir;
+                self.theme_id = nid.clone();
+                self.s.active_theme = nid.clone();
+                let labels: Vec<String> = if self.all_tab() { self.faces.iter().map(|f| f.label.clone()).collect() } else { vec![label] };
+                for l in labels {
+                    self.s.face_themes.insert(l, nid.clone());
+                }
+                self.refresh_themes();
+            }
+            Err(e) => self.toast(tf("Failed: {}", &[&e])),
+        }
     }
 
     /// Tray events + minimize-to-tray.
@@ -295,8 +439,11 @@ impl App {
     }
 
     // ---------- theme state ----------
+    /// Sends the edited theme to every face showing it.
     fn push_engine(&self) {
-        self.engine.set_theme(self.theme.clone(), self.dir.clone());
+        for f in self.faces.iter().filter(|f| self.s.theme_for(&f.label) == self.theme_id || Arc::ptr_eq(&f.engine, &self.engine)) {
+            f.engine.set_theme(self.theme.clone(), self.dir.clone());
+        }
     }
 
     fn save_now(&mut self) {
@@ -324,8 +471,21 @@ impl App {
             self.redo.clear();
             self.sel.clear();
             self.s.active_theme = id.to_string();
+            if self.all_tab() {
+                for f in self.faces.iter() {
+                    self.s.face_themes.insert(f.label.clone(), id.to_string());
+                }
+            } else if self.multi() {
+                let label = self.faces[self.cur].label.clone();
+                self.s.face_themes.insert(label, id.to_string());
+            }
             self.push_engine();
         }
+    }
+
+    /// Theme list click: the tab shows the picked theme; a copy is made only on the first edit.
+    fn pick_theme(&mut self, id: &str) {
+        self.switch_theme(id);
     }
 
     fn refresh_themes(&mut self) {
@@ -561,6 +721,13 @@ impl App {
                     let id = self.theme_id.clone();
                     self.refresh_themes();
                     self.switch_theme(&id);
+                    for (i, f) in self.faces.iter().enumerate() {
+                        if i != self.cur {
+                            if let Some((t, d)) = store::load_theme(&self.s.theme_for(&f.label)) {
+                                f.engine.set_theme(t, d);
+                            }
+                        }
+                    }
                 }
             }
             let _ = reply.send("ok".into());
@@ -624,7 +791,9 @@ impl App {
                 ui.menu_button(t("Panel"), |ui| {
                     let mut out = self.engine.output_enabled.load(Ordering::Relaxed);
                     if ui.checkbox(&mut out, t("Stream to the LCD")).changed() {
-                        self.engine.output_enabled.store(out, Ordering::Relaxed);
+                        for f in self.faces.iter() {
+                            f.engine.output_enabled.store(out, Ordering::Relaxed);
+                        }
                         self.s.output_enabled = out;
                     }
                     if ui.button(if self.suspended { t("💡 Turn screen on") } else { t("🌙 Turn screen off") }).clicked() {
@@ -632,14 +801,35 @@ impl App {
                         self.set_suspended(off);
                         ui.close_menu();
                     }
+                    if self.cube_present() && ui.button(t("🎞 Face videos...")).clicked() {
+                        self.face_videos.open = true;
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button(t("Help"), |ui| {
                     if ui.button(t("Shortcuts and tips")).clicked() { self.show_help = true; ui.close_menu(); }
                 });
+                if self.cube_present() {
+                    ui.separator();
+                    let mut pick = None;
+                    for (i, f) in self.faces.iter().enumerate() {
+                        let col = if f.dev.status().state == State::Ready { Color32::from_rgb(80, 220, 120) } else { Color32::from_rgb(160, 160, 160) };
+                        if ui.selectable_label(i == self.cur, RichText::new(f.name()).color(col)).clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                    if ui.selectable_label(self.all_tab(), t("All")).clicked() {
+                        pick = Some(self.faces.len());
+                    }
+                    if let Some(i) = pick {
+                        self.select_face(i);
+                    }
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let st = self.dev.status();
                     let (col, txt) = match st.state {
+                        State::Ready if self.s.hide_device_id => (Color32::from_rgb(80, 220, 120), format!("⏺ {:.0} fps", st.fps)),
                         State::Ready => (Color32::from_rgb(80, 220, 120), format!("⏺ {:.0} fps · {} · fw {}", st.fps, st.serial, st.firmware)),
                         State::Waking | State::Connecting => (Color32::from_rgb(255, 200, 60), format!("⏺ {}", st.message_text())),
                         State::Suspended => (Color32::from_rgb(140, 140, 160), t("⏺ screen off").into()),
@@ -648,24 +838,29 @@ impl App {
                     };
                     ui.label(RichText::new(txt).color(col));
                     ui.separator();
-                    let mut rot = self.s.rotation;
-                    egui::ComboBox::from_id_salt("rot").width(64.0).selected_text(format!("{rot}°")).show_ui(ui, |ui| {
-                        for d in [0u16, 90, 180, 270] {
-                            ui.selectable_value(&mut rot, d, format!("{d}°"));
+                    // MineCube faces keep the rotation they report; only single panels offer it
+                    if !self.multi() && self.faces[0].label.is_empty() {
+                        let mut rot = self.s.rotation;
+                        egui::ComboBox::from_id_salt("rot").width(64.0).selected_text(format!("{rot}°")).show_ui(ui, |ui| {
+                            for d in [0u16, 90, 180, 270] {
+                                ui.selectable_value(&mut rot, d, format!("{d}°"));
+                            }
+                        });
+                        if rot != self.s.rotation {
+                            self.s.rotation = rot;
+                            self.dev.send(Cmd::Rotate(rot));
                         }
-                    });
-                    if rot != self.s.rotation {
-                        self.s.rotation = rot;
-                        self.dev.send(Cmd::Rotate(rot));
+                        ui.label(t("Rotation"));
                     }
-                    ui.label(t("Rotation"));
                     let mut b = self.s.brightness as f32;
                     let r = ui.add(egui::Slider::new(&mut b, 0.0..=100.0).show_value(false));
                     if r.changed() {
                         self.s.brightness = b as u8;
                     }
                     if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                        self.dev.send(Cmd::Brightness(self.s.brightness));
+                        for f in self.faces.iter() {
+                            f.dev.send(Cmd::Brightness(self.s.brightness));
+                        }
                     }
                     ui.label(format!("☀ {}%", self.s.brightness));
                 });
@@ -675,6 +870,16 @@ impl App {
 
     fn left_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("left").resizable(true).default_width(230.0).show(ctx, |ui| {
+            if self.cube_present() {
+                ui.heading(t("Cube"));
+                let paused = self.face_videos.paused_labels();
+                if let Some(label) = self.cube.ui(ui, &self.faces, &paused) {
+                    if let Some(i) = self.faces.iter().position(|f| f.label == label) {
+                        self.select_face(i);
+                    }
+                }
+                ui.separator();
+            }
             ui.horizontal(|ui| {
                 ui.heading(t("Themes"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -692,13 +897,20 @@ impl App {
             });
             egui::ScrollArea::vertical().id_salt("themes").max_height(ui.available_height() * 0.35).show(ui, |ui| {
                 let mut go = None;
+                // on a MineCube: plain themes plus this tab's own copies
+                let tab = self.cur_label();
+                let multi = self.multi();
                 for e in &self.themes {
+                    let shown = !multi || faces::split_tab(&e.name).map_or(true, |(_, l)| l == tab) || e.id == self.theme_id;
+                    if !shown {
+                        continue;
+                    }
                     if ui.selectable_label(e.id == self.theme_id, &e.name).clicked() && e.id != self.theme_id {
                         go = Some(e.id.clone());
                     }
                 }
                 if let Some(id) = go {
-                    self.switch_theme(&id);
+                    self.pick_theme(&id);
                 }
             });
             ui.separator();
@@ -892,7 +1104,9 @@ impl App {
                 ui.end_row();
                 ui.label(t("JPEG quality"));
                 if ui.add(egui::Slider::new(&mut self.s.jpeg_quality, 40..=100)).changed() {
-                    self.engine.quality.store(self.s.jpeg_quality as u32, Ordering::Relaxed);
+                    for f in self.faces.iter() {
+                        f.engine.quality.store(self.s.jpeg_quality as u32, Ordering::Relaxed);
+                    }
                 }
                 ui.end_row();
                 ui.label(t("ffmpeg (video)"));
@@ -905,8 +1119,10 @@ impl App {
                             }
                         }
                         if ui.button(t("Apply")).clicked() {
-                            *self.engine.ffmpeg.lock().unwrap() = crate::ffmpeg_of(&self.s);
-                            self.engine.poke();
+                            for f in self.faces.iter() {
+                                *f.engine.ffmpeg.lock().unwrap() = crate::ffmpeg_of(&self.s);
+                                f.engine.poke();
+                            }
                         }
                     });
                     let f = crate::ffmpeg_of(&self.s);
@@ -932,9 +1148,17 @@ impl App {
                 ui.label(t("Date language"));
                 egui::ComboBox::from_id_salt("loc").selected_text(self.s.locale_code()).show_ui(ui, |ui| {
                     for l in ["en_US", "en_GB", "pt_BR", "pt_PT", "es_ES", "fr_FR", "de_DE", "it_IT"] {
-                        ui.selectable_value(&mut self.s.locale, l.to_string(), l);
+                        if ui.selectable_value(&mut self.s.locale, l.to_string(), l).changed() {
+                            for f in self.faces.iter() {
+                                *f.engine.locale.lock().unwrap() = self.s.locale();
+                                f.engine.poke();
+                            }
+                        }
                     }
                 });
+                ui.end_row();
+                ui.label(t("Top bar"));
+                ui.checkbox(&mut self.s.hide_device_id, t("hide serial number and firmware version"));
                 ui.end_row();
                 ui.label(t("When closing the window"));
                 let mut k = self.s.keep_running_on_close;
@@ -1170,11 +1394,18 @@ fn open_path(p: &std::path::Path) -> std::io::Result<()> {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.icon_tries > 0 {
+            self.icon_tries = if set_window_icons() { 0 } else { self.icon_tries - 1 };
+        }
+        if self.faces.iter().any(|f| !f.label.is_empty() && !matches!(f.dev.status().state, State::Searching | State::Error)) {
+            self.cube_seen = Some(Instant::now());
+        }
         self.poll_ipc(ctx);
         self.tray(ctx);
         self.check_usb();
         self.first_run_prompt();
         let before = self.theme.clone();
+        let before_id = self.theme_id.clone();
 
         // preview texture from the render engine (same frame that goes to the LCD)
         {
@@ -1208,6 +1439,9 @@ impl eframe::App for App {
         self.help_window(ctx);
         self.cpu_help_window(ctx);
         self.usb_window(ctx);
+        if self.cube_present() {
+            self.face_videos.ui(ctx, &self.faces);
+        }
         self.modals(ctx);
         if let Some(t) = self.pending_toast.take() {
             self.toast(t);
@@ -1215,6 +1449,12 @@ impl eframe::App for App {
 
         if self.theme != before {
             self.last_change = Instant::now();
+            // a theme switch, delete, or rename is not an edit of the theme's content
+            let mut renamed = before.clone();
+            renamed.name = self.theme.name.clone();
+            if self.theme_id == before_id && renamed != self.theme {
+                self.copy_on_write();
+            }
             self.push_engine();
         }
         self.commit_if_idle(ctx);

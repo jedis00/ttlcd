@@ -28,6 +28,10 @@ pub struct Settings {
     pub language: String,
     /// minimizing the editor hides it to the tray icon
     pub minimize_to_tray: bool,
+    /// MineCube face label ("USB1".."USB4") -> theme id shown on that face
+    pub face_themes: std::collections::BTreeMap<String, String>,
+    /// the top bar leaves out the panel's serial number and firmware version
+    pub hide_device_id: bool,
 }
 
 impl Default for Settings {
@@ -48,6 +52,8 @@ impl Default for Settings {
             cpu_sensor_asked: false,
             language: "en".into(),
             minimize_to_tray: true,
+            face_themes: Default::default(),
+            hide_device_id: false,
         }
     }
 }
@@ -76,6 +82,10 @@ impl Settings {
             return &self.locale;
         }
         if self.language.starts_with("pt") { "pt_BR" } else { "en_US" }
+    }
+    /// Theme id for a face; an empty label (single-panel coolers) uses the active theme.
+    pub fn theme_for(&self, label: &str) -> String {
+        self.face_themes.get(label).cloned().unwrap_or_else(|| self.active_theme.clone())
     }
     pub fn locale(&self) -> chrono::Locale {
         chrono::Locale::try_from(self.locale_code()).unwrap_or(chrono::Locale::en_US)

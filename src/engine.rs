@@ -37,11 +37,12 @@ pub struct Engine {
     pub errors: Mutex<HashMap<u64, String>>,
     pub stats: Mutex<EngineStats>,
     pub ffmpeg: Mutex<Option<PathBuf>>,
+    pub locale: Mutex<chrono::Locale>,
     stop: AtomicBool,
 }
 
 impl Engine {
-    pub fn start(theme: Theme, dir: PathBuf, hub: Arc<SensorHub>, device: Option<DeviceHandle>, quality: u8, ffmpeg: Option<PathBuf>) -> Arc<Self> {
+    pub fn start(theme: Theme, dir: PathBuf, hub: Arc<SensorHub>, device: Option<DeviceHandle>, quality: u8, ffmpeg: Option<PathBuf>, locale: chrono::Locale) -> Arc<Self> {
         let e = Arc::new(Self {
             theme: Mutex::new((Arc::new(theme), dir)),
             theme_ver: AtomicU64::new(1),
@@ -53,6 +54,7 @@ impl Engine {
             errors: Mutex::new(HashMap::new()),
             stats: Mutex::new(EngineStats::default()),
             ffmpeg: Mutex::new(ffmpeg),
+            locale: Mutex::new(locale),
             stop: AtomicBool::new(false),
         });
         let e2 = e.clone();
@@ -95,6 +97,7 @@ impl Engine {
                     r.media.clear();
                 }
             }
+            r.locale = *self.locale.lock().unwrap();
             let animated = theme.animated();
             let tv = self.theme_ver.load(Ordering::Relaxed);
             let sv = hub.version.load(Ordering::Relaxed);

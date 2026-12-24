@@ -1,6 +1,7 @@
 //! Sensor hub: one background thread refreshes all sources every `interval` and keeps a
 //! short history per sensor for graphs.
 
+mod bymon;
 mod hwinfo;
 #[cfg(target_os = "linux")]
 mod hwmon;
@@ -179,6 +180,8 @@ fn collector(hub: Arc<SensorHub>) {
         // HWiNFO shared memory (Windows): no configuration needed
         if cfg!(windows) && hwinfo::read(&mut s) {
             s.sources.push("HWiNFO");
+        } else if cfg!(windows) && bymon::read(&mut s) {
+            s.sources.push("BYMonitor");
         }
         // LibreHardwareMonitor web server: configured URL, or auto-detected on the default port
         let lhm_url = cfg.lhm_url.clone().or_else(|| cfg!(windows).then(|| "http://127.0.0.1:8085".to_string()));

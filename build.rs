@@ -21,10 +21,42 @@ fn mingw_lib_dir() -> Option<PathBuf> {
     None
 }
 
+/// Compiles assets/ttlcd.rc (the app icon) with MinGW's windres and links it into both exes,
+/// so Explorer, the taskbar and docks show the icon.
+fn icon_resource() {
+    println!("cargo:rerun-if-changed=assets/ttlcd.rc");
+    println!("cargo:rerun-if-changed=assets/ttlcd.ico");
+    let obj = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("ttlcd_icon.o");
+    for windres in ["x86_64-w64-mingw32-windres", "windres"] {
+        let ok = Command::new(windres)
+            .args(["-I", "assets", "assets/ttlcd.rc", "-O", "coff", "-o"])
+            .arg(&obj)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            println!("cargo:rustc-link-arg-bins={}", obj.display());
+            return;
+        }
+    }
+    println!("cargo:warning=windres not found; the exe is built without its icon");
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=MINGW_LIB_DIR");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if os == "windows" {
+        // ttlcd-cli shares main.rs; the last subsystem flag wins, so it links as a console program
+        if env == "gnu" {
+            println!("cargo:rustc-link-arg-bin=ttlcd-cli=-Wl,--subsystem,console");
+        } else {
+            println!("cargo:rustc-link-arg-bin=ttlcd-cli=/SUBSYSTEM:CONSOLE");
+        }
+    }
+    if os == "windows" && env == "gnu" {
+        icon_resource();
+    }
     if os != "windows" || env != "gnu" {
         return;
     }

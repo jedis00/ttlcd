@@ -1,20 +1,59 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! ttlcd — lightweight replacement for Thermaltake "TT LCD Screen" (Linux + Windows).
 
-/// println!/eprintln! that never panic: on Windows the GUI-subsystem binary may have its
-/// output pipe closed early (e.g. PowerShell does not wait for GUI programs).
+/// println!/eprintln! that never panic (a closed pipe is ignored) and that write redirected
+/// output in the console code page on Windows, so a shell reading the pipe decodes it.
 macro_rules! say {
-    ($($t:tt)*) => {{ use std::io::Write as _; let _ = writeln!(std::io::stdout(), $($t)*); }};
+    ($($t:tt)*) => {{ crate::emit(false, &format!($($t)*)); }};
 }
 macro_rules! say_err {
-    ($($t:tt)*) => {{ use std::io::Write as _; let _ = writeln!(std::io::stderr(), $($t)*); }};
+    ($($t:tt)*) => {{ crate::emit(true, &format!($($t)*)); }};
+}
+
+fn emit(err: bool, line: &str) {
+    use std::io::{IsTerminal as _, Write as _};
+    let mut text = line.to_string();
+    text.push('\n');
+    let tty = if err { std::io::stderr().is_terminal() } else { std::io::stdout().is_terminal() };
+    let bytes = if tty { text.into_bytes() } else { to_console_cp(&text) };
+    let _ = if err { std::io::stderr().write_all(&bytes) } else { std::io::stdout().write_all(&bytes) };
+}
+
+#[cfg(windows)]
+fn to_console_cp(s: &str) -> Vec<u8> {
+    use windows_sys::Win32::Globalization::{WideCharToMultiByte, CP_UTF8};
+    let cp = unsafe { windows_sys::Win32::System::Console::GetConsoleOutputCP() };
+    if cp == 0 || cp == CP_UTF8 {
+        return s.as_bytes().to_vec();
+    }
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if w.is_empty() {
+        return Vec::new();
+    }
+    unsafe {
+        let n = WideCharToMultiByte(cp, 0, w.as_ptr(), w.len() as i32, std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null_mut());
+        if n <= 0 {
+            return s.as_bytes().to_vec();
+        }
+        let mut out = vec![0u8; n as usize];
+        WideCharToMultiByte(cp, 0, w.as_ptr(), w.len() as i32, out.as_mut_ptr(), n, std::ptr::null(), std::ptr::null_mut());
+        out
+    }
+}
+
+#[cfg(not(windows))]
+fn to_console_cp(s: &str) -> Vec<u8> {
+    s.as_bytes().to_vec()
 }
 
 mod autostart;
 mod cpu_sensor;
 mod device;
 mod engine;
+mod faces;
 mod ipc;
+mod logo;
+mod mp4spec;
 mod gui;
 mod hid;
 mod i18n;
@@ -22,6 +61,7 @@ mod presets;
 mod protocol;
 mod render;
 mod sensors;
+mod split;
 mod store;
 mod theme;
 mod tray;
@@ -39,6 +79,12 @@ Usage:
   ttlcd info                 handshake and panel properties
   ttlcd themes               list installed themes
   ttlcd sensors              show detected sensors
+  ttlcd logo <face> <file>   set a face's boot video (front|right|top|left|all, MP4)
+  ttlcd standby <face> <file>  set a face's standby video (front|right|top|left|all)
+  ttlcd reboot <face>        restart a face (front|right|top|left|all)
+  ttlcd sync <face>          restart the standby video on faces in step (front|right|top|left|all)
+  ttlcd split <cube.mp4> <dir>  split an unfolded-cube video (2160x1440: Top above Front,
+                             Left | Front | Right) into front/right/top/left.mp4 (needs ffmpeg)
   ttlcd render ID out.png    render a theme to PNG (test)
   ttlcd ctl suspend|resume|reload|quit   control the running instance
 
@@ -64,8 +110,9 @@ pub fn device_config(s: &store::Settings, debug: bool) -> device::DeviceConfig {
     device::DeviceConfig {
         pid: u16::from_str_radix(s.pid.trim_start_matches("0x"), 16).ok(),
         serial: None,
+        product: None,
         brightness: s.brightness,
-        rotation: s.rotation,
+        rotation: None,
         debug,
     }
 }
@@ -167,9 +214,11 @@ fn open_editor() {
     }
 }
 
-pub fn run_background(engine: Arc<engine::Engine>, dev: device::DeviceHandle, ipc_rx: Option<gui::IpcRx>) {
+pub fn run_background(faces: Vec<faces::Face>, ipc_rx: Option<gui::IpcRx>) {
     install_signals();
-    engine.preview_enabled.store(false, Ordering::Relaxed);
+    for f in &faces {
+        f.engine.preview_enabled.store(false, Ordering::Relaxed);
+    }
     // tray icon: click opens the editor; menu toggles the screen or quits
     let tray_ok = tray::start(|e| match e {
         tray::TrayEvent::Open => open_editor(),
@@ -179,7 +228,9 @@ pub fn run_background(engine: Arc<engine::Engine>, dev: device::DeviceHandle, ip
     say_err!("[ttlcd] tray icon: {}", if tray_ok { "ok" } else { "unavailable" });
     let set_screen = |off: bool| {
         tray::SCREEN_OFF.store(off, Ordering::Relaxed);
-        dev.send(if off { device::Cmd::Suspend } else { device::Cmd::Resume });
+        for f in &faces {
+            f.dev.send(if off { device::Cmd::Suspend } else { device::Cmd::Resume });
+        }
     };
     'outer: while RUNNING.load(Ordering::Relaxed) {
         match SIGNAL.swap(0, Ordering::SeqCst) {
@@ -197,12 +248,14 @@ pub fn run_background(engine: Arc<engine::Engine>, dev: device::DeviceHandle, ip
                     ipc::Msg::Resume => set_screen(false),
                     ipc::Msg::Reload => {
                         let s = store::Settings::load();
-                        if let Some((t, d)) = store::load_theme(&s.active_theme) {
-                            engine.set_theme(t, d);
+                        for f in &faces {
+                            if let Some((t, d)) = store::load_theme(&s.theme_for(&f.label)) {
+                                f.engine.set_theme(t, d);
+                            }
+                            f.engine.quality.store(s.jpeg_quality as u32, Ordering::Relaxed);
+                            *f.engine.locale.lock().unwrap() = s.locale();
+                            f.dev.send(device::Cmd::Brightness(s.brightness));
                         }
-                        engine.quality.store(s.jpeg_quality as u32, Ordering::Relaxed);
-                        dev.send(device::Cmd::Brightness(s.brightness));
-                        dev.send(device::Cmd::Rotate(s.rotation));
                     }
                     ipc::Msg::Show => {}
                 }
@@ -211,8 +264,7 @@ pub fn run_background(engine: Arc<engine::Engine>, dev: device::DeviceHandle, ip
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     tray::remove();
-    engine.stop();
-    dev.shutdown();
+    faces::shutdown_all(&faces, std::time::Duration::from_millis(2000));
 }
 
 fn arg_value(args: &[String], k: &str) -> Option<String> {
@@ -252,10 +304,109 @@ fn main() {
                 say!("{:<24} {}", t.id, t.name);
             }
         }
+        Some("split") => {
+            let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+            let (Some(input), Some(dir)) = (pos.get(1), pos.get(2)) else {
+                say_err!("usage: ttlcd-cli split <cube.mp4> <output dir>");
+                std::process::exit(2)
+            };
+            if let Err(e) = split::split(std::path::Path::new(input.as_str()), std::path::Path::new(dir.as_str()), &|m| say!("{m}")) {
+                say_err!("{e}");
+                std::process::exit(1)
+            }
+        }
+        Some("sync") => {
+            let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+            let Some(labels) = pos.get(1).and_then(|f| logo::face_labels(f)) else {
+                say_err!("usage: ttlcd-cli sync <front|right|top|left|all>");
+                std::process::exit(2)
+            };
+            if ipc::send("ping").is_some() {
+                say_err!("the ttlcd GUI is running; close it or use its Face videos window");
+                std::process::exit(1)
+            }
+            if let Some(app) = logo::streaming_app_running() {
+                say_err!("{app} is running and streams to the faces; exit it from the tray first");
+                std::process::exit(1)
+            }
+            if !logo::sync(&labels, debug, &|label, m| say!("face {label}: {m}")) {
+                std::process::exit(1)
+            }
+        }
+        Some("reboot") => {
+            let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+            let Some(labels) = pos.get(1).and_then(|f| logo::face_labels(f)) else {
+                say_err!("usage: ttlcd-cli reboot <front|right|top|left|all>");
+                std::process::exit(2)
+            };
+            if ipc::send("ping").is_some() {
+                say_err!("the ttlcd GUI is running; close it or use its Face videos window");
+                std::process::exit(1)
+            }
+            if let Some(app) = logo::streaming_app_running() {
+                say_err!("{app} is running and streams to the faces; exit it from the tray first");
+                std::process::exit(1)
+            }
+            if !logo::reboot(&labels, debug, &|label, m| say!("face {label}: {m}")) {
+                std::process::exit(1)
+            }
+        }
+        Some(c @ ("logo" | "standby")) => {
+            let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+            let (Some(face), Some(path)) = (pos.get(1), pos.get(2)) else {
+                say_err!("usage: ttlcd-cli {c} <front|right|top|left|all> <video.mp4>");
+                std::process::exit(2)
+            };
+            let Some(labels) = logo::face_labels(face) else {
+                say_err!("unknown face {face}: use front, right, top, left or all");
+                std::process::exit(2)
+            };
+            if ipc::send("ping").is_some() {
+                say_err!("the ttlcd GUI is running; close it or use its Face videos window");
+                std::process::exit(1)
+            }
+            if let Some(app) = logo::streaming_app_running() {
+                say_err!("{app} is running and streams to the faces; exit it from the tray first");
+                std::process::exit(1)
+            }
+            let data = match std::fs::read(path) {
+                Ok(d) => d,
+                Err(e) => {
+                    say_err!("{path}: {e}");
+                    std::process::exit(1)
+                }
+            };
+            let slot = if c == "logo" { logo::Slot::Boot } else { logo::Slot::Standby };
+            let mut failed = false;
+            for label in labels {
+                if let Err(e) = logo::upload(label, slot, &data, debug, &|m| say!("{m}")) {
+                    say_err!("face {label} failed: {e}");
+                    failed = true;
+                }
+            }
+            if failed {
+                std::process::exit(1)
+            }
+        }
         Some("sensors") => {
             let hub = sensors::SensorHub::start(sensor_config(&settings));
-            std::thread::sleep(std::time::Duration::from_millis(2300));
+            let t0 = std::time::Instant::now();
+            let mut first = None;
+            loop {
+                let v = hub.version.load(std::sync::atomic::Ordering::Relaxed);
+                if v >= 1 && first.is_none() {
+                    first = Some(t0.elapsed());
+                }
+                if v >= 2 || t0.elapsed().as_secs() >= 20 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if debug {
+                say_err!("first sample {:.2}s, second sample {:.2}s", first.unwrap_or_default().as_secs_f32(), t0.elapsed().as_secs_f32());
+            }
             let s = hub.snapshot();
+            say!("sources: {}", s.sources.join(", "));
             for id in &s.order {
                 let r = &s.map[id];
                 say!("{:<36} {:>10.2} {:<5} {}", r.id, r.value, r.unit, r.label);
@@ -298,7 +449,8 @@ fn main() {
             std::fs::write(std::path::Path::new(&out).with_extension("jpg"), j).ok();
         }
         Some("icon") => {
-            let ic = gui::icon();
+            let size = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(64);
+            let ic = gui::icon_sized(size);
             let out = args.get(1).cloned().unwrap_or("ttlcd.png".into());
             image::save_buffer(&out, &ic.rgba, ic.width, ic.height, image::ExtendedColorType::Rgba8).expect("png");
         }
@@ -330,18 +482,18 @@ fn main() {
             if let usb_access::Access::Denied(n) = usb_access::status() {
                 say_err!("[ttlcd] no permission to open {n}: install the udev rule (open the editor once, or run install.sh)");
             }
-            let id = arg_value(&args, "--theme").unwrap_or(settings.active_theme.clone());
-            let (t, dir) = store::load_theme(&id).or_else(|| store::list_themes().first().and_then(|e| store::load_theme(&e.id))).expect("no theme");
+            let theme = arg_value(&args, "--theme");
             let hub = sensors::SensorHub::start(sensor_config(&settings));
             ensure_cpu_sensor(hub.clone());
-            let dev = device::DeviceHandle::spawn(device_config(&settings, debug));
-            let eng = engine::Engine::start(t, dir, hub, Some(dev.clone()), settings.jpeg_quality, ffmpeg_of(&settings));
+            let faces = faces::start(&settings, &hub, debug, theme.as_deref(), device::face_labels());
             if debug {
-                let (e2, d2) = (eng.clone(), dev.clone());
+                let pairs: Vec<_> = faces.iter().map(|f| (f.label.clone(), f.engine.clone(), f.dev.clone())).collect();
                 std::thread::spawn(move || loop {
                     std::thread::sleep(std::time::Duration::from_secs(5));
-                    let (s, d) = (*e2.stats.lock().unwrap(), d2.status());
-                    say_err!("[ttlcd] {:?} render {:.1} fps ({:.1} ms + jpeg {:.1} ms, {:.0} KB q{}) | usb {:.1} fps {:.1} ms", d.state, s.fps, s.render_ms, s.encode_ms, s.jpeg_kb, s.quality, d.fps, d.send_ms);
+                    for (l, e2, d2) in &pairs {
+                        let (s, d) = (*e2.stats.lock().unwrap(), d2.status());
+                        say_err!("[ttlcd {l}] {:?} render {:.1} fps ({:.1} ms + jpeg {:.1} ms, {:.0} KB q{}) | usb {:.1} fps {:.1} ms", d.state, s.fps, s.render_ms, s.encode_ms, s.jpeg_kb, s.quality, d.fps, d.send_ms);
+                    }
                 });
             }
             if let Some(secs) = arg_value(&args, "--duration").and_then(|s| s.parse::<u64>().ok()) {
@@ -350,7 +502,7 @@ fn main() {
                     SIGNAL.store(1, Ordering::SeqCst);
                 });
             }
-            run_background(eng, dev, ipc_rx);
+            run_background(faces, ipc_rx);
         }
         _ => gui::run(settings, debug),
     }
