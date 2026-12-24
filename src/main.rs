@@ -216,8 +216,9 @@ pub fn run_background(faces: Vec<faces::Face>, ipc_rx: Option<gui::IpcRx>) {
     for f in &faces {
         f.engine.preview_enabled.store(false, Ordering::Relaxed);
     }
-    // tray icon: click opens the editor; menu toggles the screen or quits
-    let tray_ok = tray::start(|e| match e {
+    // tray icon: click opens the editor; menu toggles the screen or quits.
+    // ttlcd-cli has no tray, so it can never open the editor; Ctrl+C or "ctl quit" stops it.
+    let tray_ok = !CLI && tray::start(|e| match e {
         tray::TrayEvent::Open => open_editor(),
         tray::TrayEvent::ToggleScreen => SIGNAL.store(if tray::SCREEN_OFF.load(Ordering::Relaxed) { 3 } else { 2 }, Ordering::SeqCst),
         tray::TrayEvent::Quit => SIGNAL.store(1, Ordering::SeqCst),
@@ -264,6 +265,33 @@ pub fn run_background(faces: Vec<faces::Face>, ipc_rx: Option<gui::IpcRx>) {
     faces::shutdown_all(&faces, std::time::Duration::from_millis(2000));
 }
 
+/// The help text with the version on the line under the program name.
+fn help_text() -> String {
+    let help = if i18n::is_pt() { HELP_PT } else { HELP_EN };
+    let (name, rest) = help.split_once('\n').unwrap_or((help, ""));
+    let text = format!("{name}\nv{}\n{rest}", env!("CARGO_PKG_VERSION"));
+    if !CLI {
+        return text;
+    }
+    // ttlcd-cli: drop the line for opening the editor and name ttlcd-cli in each command;
+    // continuation lines move right by the same 4 characters so they stay under their text
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if let Some(cmd) = line.strip_prefix("  ttlcd ") {
+            if !cmd.starts_with("    ") {
+                out.push(format!("  ttlcd-cli {cmd}"));
+            }
+        } else if line.starts_with("      ") {
+            out.push(format!("    {line}"));
+        } else if i == 0 {
+            out.push(line.replacen("ttlcd", "ttlcd-cli", 1));
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.join("\n")
+}
+
 fn arg_value(args: &[String], k: &str) -> Option<String> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
 }
@@ -272,7 +300,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let debug = args.iter().any(|a| a == "--debug");
     #[cfg(windows)]
-    if args.iter().any(|a| !a.starts_with("--") || a == "--debug" || a == "--help") {
+    if args.iter().any(|a| !a.starts_with("--") || a == "--debug" || a == "--help" || a == "-h") {
         // CLI use from a console: attach to it so say! works with the GUI subsystem build
         unsafe {
             windows_sys::Win32::System::Console::AttachConsole(u32::MAX);
@@ -287,10 +315,10 @@ fn main() {
     }
     i18n::set_lang(&settings.language);
     store::ensure_presets();
-    let cmd = args.iter().find(|a| !a.starts_with("--") && Some(*a) != arg_value(&args, "--theme").as_ref() && Some(*a) != arg_value(&args, "--pid").as_ref() && Some(*a) != arg_value(&args, "--lang").as_ref()).cloned();
+    let cmd = args.iter().find(|a| *a == "--help" || *a == "-h").map(|_| "help".to_string()).or_else(|| args.iter().find(|a| !a.starts_with("-") && Some(*a) != arg_value(&args, "--theme").as_ref() && Some(*a) != arg_value(&args, "--pid").as_ref() && Some(*a) != arg_value(&args, "--lang").as_ref()).cloned());
 
     match cmd.as_deref() {
-        Some("help") => say!("{}", if i18n::is_pt() { HELP_PT } else { HELP_EN }),
+        Some("help") => say!("{}", help_text()),
         Some("list") => {
             for d in hid::enumerate(device::VENDOR) {
                 say!("{:04x}:{:04x}  sn={}  usage_page={:#06x}  {}  {}", d.vendor_id, d.product_id, d.serial, d.usage_page, d.product, d.path);
@@ -501,6 +529,12 @@ fn main() {
             }
             run_background(faces, ipc_rx);
         }
+        Some(c) if CLI => {
+            say_err!("unknown command: {c}");
+            say!("{}", help_text());
+            std::process::exit(2);
+        }
+        None if CLI => say!("{}", help_text()),
         _ => gui::run(settings, debug),
     }
 }
