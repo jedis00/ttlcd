@@ -153,9 +153,13 @@ The layout was set up on a cube mounted with its blank side facing down. A cube 
 
 ## Download
 
-Get the packages from **[Releases](https://github.com/b1itt3ss-creator/ttlcd/releases/latest)**. They include everything needed; nothing else is downloaded later.
+This fork's **[Releases](https://github.com/jedis00/ttlcd/releases/latest)** have one Windows package, with MineCube support:
 
-These are the upstream packages, without MineCube support. This fork has no release packages yet: build it from source (see [Building](#building)).
+| Package | Contents |
+|---|---|
+| `ttlcd-…-windows-x64.zip` | `ttlcd.exe` (editor), `ttlcd-cli.exe` (commands), `ffmpeg.exe` (videos), licenses |
+
+The upstream packages, without MineCube support, are on the **[upstream Releases](https://github.com/b1itt3ss-creator/ttlcd/releases/latest)**. They include everything needed; nothing else is downloaded later.
 
 | Package | Contents |
 |---|---|

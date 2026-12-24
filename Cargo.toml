@@ -1,6 +1,6 @@
 [package]
 name = "ttlcd"
-version = "0.12.1"
+version = "0.13.0"
 edition = "2021"
 description = "Lightweight cross-platform replacement for Thermaltake TT LCD Screen (AIO LCD, USB 264a:2348)"
 license = "MIT"

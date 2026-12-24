@@ -1,0 +1,49 @@
+# Builds the Windows package and opens a draft release. Started by hand from the Actions tab.
+name: release
+on: workflow_dispatch
+permissions:
+  contents: write
+env:
+  FFMPEG_REPO: FFmpeg-Builds/FFmpeg-Builds
+  FFMPEG_ASSET: ffmpeg-n8.1-latest-win64-lgpl-8.1.zip
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 zip
+          rustup target add x86_64-pc-windows-gnu
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release --target x86_64-pc-windows-gnu
+      - name: ffmpeg
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          digest=$(gh api "repos/$FFMPEG_REPO/releases/tags/latest" --jq ".assets[] | select(.name == \"$FFMPEG_ASSET\") | .digest")
+          test -n "$digest"
+          curl -fsSL -o ffmpeg.zip "https://github.com/$FFMPEG_REPO/releases/download/latest/$FFMPEG_ASSET"
+          echo "${digest#sha256:}  ffmpeg.zip" | sha256sum -c
+          unzip -j ffmpeg.zip '*/bin/ffmpeg.exe' -d ffmpeg
+          echo "FFMPEG_DIGEST=$digest" >> "$GITHUB_ENV"
+      - name: Package
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          d="ttlcd-$v-windows-x64"
+          mkdir -p "dist/$d"
+          cp target/x86_64-pc-windows-gnu/release/ttlcd.exe target/x86_64-pc-windows-gnu/release/ttlcd-cli.exe ffmpeg/ffmpeg.exe LICENSE README.md "dist/$d/"
+          cp -r LICENSES "dist/$d/"
+          printf '%s\n' "ffmpeg.exe is the LGPL build $FFMPEG_ASSET from https://github.com/$FFMPEG_REPO" "($FFMPEG_DIGEST). FFmpeg source: https://github.com/FFmpeg/FFmpeg" > "dist/$d/FFMPEG-SOURCE.txt"
+          (cd dist && zip -qr "$d.zip" "$d")
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "PACKAGE=dist/$d.zip" >> "$GITHUB_ENV"
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git log -1 --format=%B > notes.md
+          gh release create "v$VERSION" "$PACKAGE" --draft --target "$GITHUB_SHA" --title "ttlcd $VERSION" --notes-file notes.md
