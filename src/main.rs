@@ -1,6 +1,3 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! ttlcd — lightweight replacement for Thermaltake "TT LCD Screen" (Linux + Windows).
-
 /// println!/eprintln! that never panic (a closed pipe is ignored) and that write redirected
 /// output in the console code page on Windows, so a shell reading the pipe decodes it.
 macro_rules! say {

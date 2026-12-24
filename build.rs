@@ -46,14 +46,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MINGW_LIB_DIR");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if os == "windows" {
-        // ttlcd-cli shares main.rs; the last subsystem flag wins, so it links as a console program
-        if env == "gnu" {
-            println!("cargo:rustc-link-arg-bin=ttlcd-cli=-Wl,--subsystem,console");
-        } else {
-            println!("cargo:rustc-link-arg-bin=ttlcd-cli=/SUBSYSTEM:CONSOLE");
-        }
-    }
     if os == "windows" && env == "gnu" {
         icon_resource();
     }

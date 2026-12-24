@@ -2,6 +2,8 @@
 //! The installer drops a udev rule; the AppImage cannot, so the app offers to install the
 //! same rule itself through pkexec (graphical password prompt, once).
 
+// NoPanel and Denied are only produced by the Linux check
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
     /// no Thermaltake LCD connected
